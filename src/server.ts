@@ -5,10 +5,13 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { extname, join, resolve, sep } from "node:path";
 import { hasProviderKey, loadDotEnv, monitoringDataDir, productDataDir, runsDir } from "./config/env.js";
+import { saveStoredKeys } from "./config/keystore.js";
 import { ProviderCatalog, PROVIDER_MODEL_CAPABILITIES } from "./providers/catalog.js";
 import { AuditRunner } from "./runner/audit-runner.js";
 import { AuditPlanner } from "./runner/audit-planner.js";
 import { entityFromInput } from "./utils/domain.js";
+import { clearPlanDraft, loadPlanDraft, savePlanDraft } from "./store/plan-draft.js";
+import { loadUiState, saveUiState } from "./store/ui-state.js";
 import type { AuditPlan, Entity, KeywordMode, MonitoringPrompt, PromptAuditCategory, PromptType, ProviderTarget, WebSearchRequestMode } from "./core/types.js";
 import { renderAppHtml } from "./ui/app-html.js";
 import { sha256 } from "./utils/hash.js";
@@ -553,6 +556,10 @@ async function listRunSummaries(): Promise<any[]> {
   });
 }
 
+function providersPayload() {
+  return new ProviderCatalog().list().map((provider) => ({ ...provider, keyConfigured: hasProviderKey(provider.id) }));
+}
+
 async function handle(req: IncomingMessage, res: ServerResponse, dependencies: ProductServerDependencies = {}): Promise<void> {
   const method = req.method || "GET";
   const url = new URL(req.url || "/", "http://localhost");
@@ -578,16 +585,39 @@ async function handle(req: IncomingMessage, res: ServerResponse, dependencies: P
   }
   if (method === "GET" && url.pathname === "/health") return send(res, 200, { ok: true });
   if (method === "GET" && url.pathname === "/providers") {
-    return send(
-      res,
-      200,
-      new ProviderCatalog().list().map((provider) => ({ ...provider, keyConfigured: hasProviderKey(provider.id) })),
-    );
+    return send(res, 200, providersPayload());
+  }
+  if (method === "POST" && url.pathname === "/settings/keys") {
+    const body = await readJson(req);
+    if (typeof body.keys !== "object" || body.keys === null || Array.isArray(body.keys)) {
+      return send(res, 400, { error: "keys object is required" });
+    }
+    const updates: Record<string, string> = {};
+    for (const [key, value] of Object.entries(body.keys as Record<string, unknown>)) {
+      if (typeof value !== "string") return send(res, 400, { error: `value for ${key} must be a string` });
+      updates[key] = value;
+    }
+    try {
+      saveStoredKeys(updates);
+    } catch (error) {
+      return send(res, 400, { error: error instanceof Error ? error.message : String(error) });
+    }
+    return send(res, 200, providersPayload());
   }
   if (method === "GET" && url.pathname === "/provider-models") {
     return send(res, 200, await PROVIDER_MODEL_CAPABILITIES.list());
   }
   if (method === "GET" && url.pathname === "/runs") return send(res, 200, await listRunSummaries());
+  if (method === "GET" && url.pathname === "/plan-draft") return send(res, 200, { draft: loadPlanDraft() });
+  if (method === "GET" && url.pathname === "/ui-state") return send(res, 200, { state: loadUiState() });
+  if (method === "PUT" && url.pathname === "/ui-state") {
+    const body = await readJson(req);
+    try {
+      return send(res, 200, { state: saveUiState(body) });
+    } catch (error) {
+      return send(res, 400, { error: error instanceof Error ? error.message : String(error) });
+    }
+  }
   if (method === "GET" && route.length === 2 && route[0] === "audit-jobs") {
     const job = auditJobs.read(route[1] || "");
     return job ? send(res, 200, job) : send(res, 404, { error: "audit job not found" });
@@ -898,6 +928,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, dependencies: P
       autoDiscover: input.autoDiscover,
       targetNameExplicit: input.targetNameExplicit,
     });
+    savePlanDraft(plan);
     return send(res, 201, { plan });
   }
 
@@ -954,6 +985,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, dependencies: P
       });
       materialized = await new RunOrchestrator(projectStore).recordAuditOutput(output.audit, output.paths);
     }
+    clearPlanDraft();
     return send(res, 201, {
       auditId: output.audit.id,
       projectId: materialized.project.id,

@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { splitLines, stripMatchingQuotes } from "../utils/text.js";
+import { storedKeyValue } from "./keystore.js";
 
 const PROVIDER_ENV_KEYS: Record<string, string[]> = {
   openrouter: ["OPENROUTER_API_KEY", "OPENROUTER_KEY"],
@@ -66,7 +67,10 @@ export function providerEnvKeys(providerId: string): string[] {
 }
 
 export function openAICompatibleBaseUrl(): string | undefined {
-  const value = process.env.OPENAI_COMPATIBLE_BASE_URL || process.env.OPENAI_COMPATIBLE_BASEURL;
+  const value =
+    process.env.OPENAI_COMPATIBLE_BASE_URL ||
+    process.env.OPENAI_COMPATIBLE_BASEURL ||
+    storedKeyValue("OPENAI_COMPATIBLE_BASE_URL");
   return value?.trim() || undefined;
 }
 
@@ -74,13 +78,15 @@ function envSecretValue(key: string): string | undefined {
   const direct = process.env[key];
   if (direct?.trim()) return direct.trim();
   const filePath = process.env[`${key}_FILE`];
-  if (!filePath?.trim()) return undefined;
-  try {
-    const fromFile = readFileSync(filePath.trim(), "utf8").trim();
-    return fromFile || undefined;
-  } catch {
-    return undefined;
+  if (filePath?.trim()) {
+    try {
+      const fromFile = readFileSync(filePath.trim(), "utf8").trim();
+      if (fromFile) return fromFile;
+    } catch {
+      // fall through to the stored-keys file
+    }
   }
+  return storedKeyValue(key);
 }
 
 export function resolveProviderKey(providerId: string, explicitKey?: string): string {
